@@ -1,5 +1,18 @@
 # HoloNight Search
 
+## Codex session scope
+
+The repository where the session starts defines its scope for the entire session.
+Start cross-repository work and umbrella work, including changing component
+pins and coordinated installation, from the HoloNight umbrella root.
+
+If the session starts in a component checkout or any directory within it,
+keep edits, Git operations, and verification scoped to that component. If the
+task requires work in the umbrella or another component, stop and tell the
+user which work must be done from a new session at the umbrella root. Changing
+directories or invoking tools against another checkout does not broaden the
+session's scope.
+
 Use Conventional Commits. This repository owns only the reusable C++23/Qt Core index, query matching, ranking, and installed CMake target. Consumers own source collection, policy, scheduling, UI, and navigation. Run provider CTest, installed-package consumer, and the representative Release benchmark before handoff. Do not publish or update umbrella pins without authorization.
 
 
