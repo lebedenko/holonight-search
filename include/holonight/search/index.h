@@ -69,6 +69,7 @@ class Index {
     quint64 character_mask = 0;
   };
   using Batch = QVector<IndexedRecord>;
+  static std::shared_ptr<const Batch> buildBatch(QVector<Record> records);
   QHash<QString, QVector<std::shared_ptr<const Batch>>> sources_;
   mutable QReadWriteLock lock_;
 };
