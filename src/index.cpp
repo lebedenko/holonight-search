@@ -6,6 +6,7 @@
 #include <queue>
 
 #include <algorithm>
+#include <bit>
 #include <holonight/search/index.h>
 #include <limits>
 #include <thread>
@@ -14,10 +15,10 @@
 namespace HolonightSearch {
 namespace {
 
-quint64 characterMask(const QString& text) {
+quint64 characterMask(QStringView text) {
   quint64 mask = 0;
   for (const QChar character : text) {
-    const ushort code = character.toCaseFolded().unicode();
+    const ushort code = character.unicode();
     if (code >= 'a' && code <= 'z') {
       mask |= quint64{1} << (code - 'a');
     } else if (code >= '0' && code <= '9') {
@@ -49,9 +50,38 @@ bool boundary(const QString& text, qsizetype position) {
          (previous.isLower() && current.isUpper());
 }
 
+int basenameBonus(const QString& term, const QString& name, const QString& original, bool file, bool multiple) {
+  int bonus = 0;
+  if (file) {
+    const auto dot = name.lastIndexOf(u'.');
+    if (dot > 0 && dot + 1 < name.size()) {
+      const auto suffix = QStringView(name).sliced(dot);
+      if (suffix == term) {
+        bonus += 64;
+      } else if (suffix.sliced(1) == term) {
+        bonus += 32;
+      }
+    }
+  }
+  if (multiple && term.size() >= 2) {
+    const auto start = name.indexOf(term);
+    if (start >= 0 && boundary(original, start)) {
+      const auto end = start + term.size();
+      bonus += 8;
+      if (end == name.size() || boundary(original, end)) {
+        bonus += 20;
+      }
+    }
+  }
+  return bonus;
+}
+
 struct Term {
   QString text;
   quint64 mask = 0;
+  QVector<QString> swaps;
+  quint64 trailingMask = 0;
+  bool uniqueLetters = false;
 };
 
 bool poll(const Detail::Cancellation& cancellation, qsizetype position) {
@@ -256,12 +286,18 @@ std::shared_ptr<const Index::Batch> Index::buildBatch(QVector<Record> records) {
     IndexedRecord entry;
     entry.id = std::move(record.id);
     entry.boost = record.boost;
+    entry.file = record.file;
     entry.fields.reserve(record.fields.size());
     for (Field& field : record.fields) {
       IndexedField indexed;
       indexed.value = std::move(field);
       indexed.folded = fold(indexed.value.text);
       indexed.character_mask = characterMask(indexed.folded);
+      for (qsizetype i = 1; i < indexed.folded.size(); ++i) {
+        if (boundary(indexed.value.text, i)) {
+          indexed.boundary_mask |= characterMask(QStringView(indexed.folded).sliced(i, 1));
+        }
+      }
       entry.character_mask |= indexed.character_mask;
       entry.fields.append(std::move(indexed));
     }
@@ -303,6 +339,44 @@ qsizetype Index::size() const {
 }
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
+QString normalizedQuery(const QString& query) {
+  const bool sensitive = std::ranges::any_of(query, [](QChar c) { return c.isUpper(); });
+  auto words = (sensitive ? query : fold(query)).split(QRegularExpression(QStringLiteral("\\s+")), Qt::SkipEmptyParts);
+  std::ranges::sort(words);
+  return words.join(u' ');
+}
+
+Boosts selectionBoosts(const QVector<Selection>& selections, const QString& query, qint64 nowMs) {
+  const auto normalized = normalizedQuery(query);
+  const auto terms = normalized.split(u' ', Qt::SkipEmptyParts);
+  Boosts result;
+  constexpr qint64 week = 7 * 24 * 60 * 60 * 1000;
+  for (const auto& selection : selections) {
+    if (selection.timestampMs <= 0 || selection.timestampMs > nowMs || normalized.isEmpty()) {
+      continue;
+    }
+    const auto age = (nowMs - selection.timestampMs) / week;
+    if (age >= 4) {
+      continue;
+    }
+    const auto previous = normalizedQuery(selection.query);
+    int points = 2;
+    if (previous == normalized) {
+      points += 10;
+    } else {
+      const auto earlier = previous.split(u' ', Qt::SkipEmptyParts);
+      if (earlier.size() == terms.size() && std::ranges::equal(terms, earlier, [](const QString& a, const QString& b) {
+            return a.startsWith(b) || b.startsWith(a);
+          })) {
+        points += 4;
+      }
+    }
+    auto& boost = result[selection.source][selection.id];
+    boost = std::min(32, boost + (points >> age));
+  }
+  return result;
+}
+
 QVector<Result> Index::search(const QString& query, Options options) const {
   const Detail::Cancellation cancellation{.flag = options.cancelled, .stop = {}};
   if (cancellation.requested() || options.limit <= 0 || query.trimmed().isEmpty()) {
@@ -315,9 +389,33 @@ QVector<Result> Index::search(const QString& query, Options options) const {
       return {};
     }
     const QString text = caseSensitive ? part : fold(part);
-    terms.append({.text = text, .mask = characterMask(text)});
+    const auto folded = caseSensitive ? fold(text) : text;
+    Term term{.text = text, .mask = characterMask(folded), .swaps = {}};
+    if (std::ranges::all_of(folded, [](QChar c) { return c.unicode() < 128 && c.isLetterOrNumber(); })) {
+      term.trailingMask = characterMask(QStringView(folded).sliced(1));
+      term.uniqueLetters = std::popcount(term.mask) == text.size();
+    } else {
+      term.trailingMask = ~quint64{0};
+    }
+    if (options.adjacentSwaps && text.size() >= 4 && text.size() <= 64) {
+      for (qsizetype i = 1; i < text.size(); ++i) {
+        if (cancellation.requested()) {
+          return {};
+        }
+        if (text[i - 1].isLetter() && text[i].isLetter() && text[i - 1] != text[i]) {
+          QString variant = text;
+          std::swap(variant[i - 1], variant[i]);
+          term.swaps.append(std::move(variant));
+        }
+      }
+    }
+    terms.append(std::move(term));
   }
 
+  quint64 requiredMask = 0;
+  for (const auto& term : std::as_const(terms)) {
+    requiredMask |= term.mask;
+  }
   struct Group {
     QString source;
     std::shared_ptr<const Batch> batch;
@@ -345,12 +443,17 @@ QVector<Result> Index::search(const QString& query, Options options) const {
     const IndexedField* field = nullptr;
     Detail::Match match;
   };
-  auto selectField = [&](const IndexedRecord& record, const Term& term, bool positionsNeeded,
+  auto selectField = [&](const IndexedRecord& record, const Term& term, const QString& spelling, bool positionsNeeded,
                          const Detail::Cancellation& cancel) {
     Selection winner;
     auto matchField = [&](const IndexedField& field, bool positions) {
-      return Detail::matchTerm(term.text, field.value.text, caseSensitive ? field.value.text : field.folded, positions,
-                               cancel);
+      const auto& haystack = caseSensitive ? field.value.text : field.folded;
+      // A prefix reaches the maximum score when no later term character can earn a boundary bonus.
+      if (!positions && spelling == term.text && term.trailingMask != ~quint64{0} && haystack.startsWith(spelling) &&
+          (field.boundary_mask & term.trailingMask) == 0) {
+        return Detail::Match{.score = 28 * spelling.size() - haystack.size() / 8, .positions = {}};
+      }
+      return Detail::matchTerm(spelling, field.value.text, haystack, positions, cancel);
     };
     auto winsTie = [&](const IndexedField& field, Detail::Match& match) {
       if (field.value.name != winner.field->value.name) {
@@ -373,13 +476,24 @@ QVector<Result> Index::search(const QString& query, Options options) const {
       if ((field.character_mask & term.mask) != term.mask) {
         continue;
       }
+      const bool basename = options.profile == Profile::Path && field.value.name == QStringLiteral("name");
+      if (!basename && winner.match.score) {
+        const qsizetype boundaries =
+            term.uniqueLetters ? 1 + std::popcount(field.boundary_mask & term.mask) : spelling.size();
+        const auto maximum =
+            28 * spelling.size() - 12 + 12 * boundaries - field.value.text.size() / 8 + field.value.weight;
+        if (maximum < *winner.match.score) {
+          continue;
+        }
+      }
       auto match = matchField(field, false);
       if (!match.score) {
         continue;
       }
       *match.score += field.value.weight;
-      if (options.profile == Profile::Path && field.value.name == QStringLiteral("name")) {
-        *match.score += 60;
+      if (basename) {
+        *match.score += 60 + basenameBonus(spelling, caseSensitive ? field.value.text : field.folded, field.value.text,
+                                           record.file, terms.size() > 1);
       }
       if (match.score < winner.match.score || (match.score == winner.match.score && !winsTie(field, match))) {
         continue;
@@ -392,6 +506,34 @@ QVector<Result> Index::search(const QString& query, Options options) const {
     return winner;
   };
 
+  auto selectTerm = [&](const IndexedRecord& record, const Term& term, bool positionsNeeded,
+                        const Detail::Cancellation& cancel) {
+    auto winner = selectField(record, term, term.text, positionsNeeded, cancel);
+    if (winner.match.score) {
+      return winner;
+    }
+    for (const auto& variant : term.swaps) {
+      if (cancel.requested()) {
+        return Selection{};
+      }
+      auto corrected = selectField(record, term, variant, positionsNeeded, cancel);
+      if (corrected.match.score > winner.match.score) {
+        winner = std::move(corrected);
+      }
+    }
+    if (winner.match.score) {
+      *winner.match.score -= 48;
+    }
+    return winner;
+  };
+
+  // Run the shortest terms first for rejection, retaining the original
+  // term order when reconstructing the selected highlights.
+  QVector<const Term*> scoringTerms;
+  for (const auto& term : std::as_const(terms)) {
+    scoringTerms.append(&term);
+  }
+  std::ranges::stable_sort(scoringTerms, {}, [](const Term* term) { return term->text.size(); });
   struct Ranked {
     const QString* source;
     const IndexedRecord* record;
@@ -415,8 +557,13 @@ QVector<Result> Index::search(const QString& query, Options options) const {
       heap.push(candidate);
     }
   };
+  const bool filtering = options.order == Order::Input;
+  QVector<Ranked> ordered;
+  if (filtering) {
+    std::ranges::stable_sort(groups, {}, &Group::source);
+  }
   const auto hardware = std::max(1U, std::thread::hardware_concurrency());
-  const int workers = static_cast<int>(std::min<qsizetype>({1 + ((count - 1) / 8192), 8, hardware}));
+  const int workers = filtering ? 1 : static_cast<int>(std::min<qsizetype>({1 + ((count - 1) / 8192), 8, hardware}));
   std::vector<Heap> partial(static_cast<size_t>(workers));
   // Distribute the remainder over the first ranges, even inside a single batch.
   auto offset = [&](int worker) { return (worker * (count / workers)) + std::min<qsizetype>(worker, count % workers); };
@@ -432,20 +579,21 @@ QVector<Result> Index::search(const QString& query, Options options) const {
       if (base >= end) {
         break;
       }
+      const auto boosts = options.boosts ? options.boosts->constFind(group.source) : Boosts::const_iterator{};
+      const bool boosted = options.boosts && boosts != options.boosts->cend();
       const qsizetype last = std::min(end, group.end) - base;
       for (qsizetype i = std::max(begin, base) - base; i < last; ++i) {
         if (cancel.requested()) {
           return;
         }
         const IndexedRecord& record = group.batch->at(i);
-        if (std::ranges::any_of(std::as_const(terms),
-                                [&](const Term& term) { return (record.character_mask & term.mask) != term.mask; })) {
+        if ((record.character_mask & requiredMask) != requiredMask) {
           continue;
         }
         qint64 score = record.boost;
         bool matched = true;
-        for (const Term& term : std::as_const(terms)) {
-          const auto selection = selectField(record, term, false, cancel);
+        for (const Term* term : std::as_const(scoringTerms)) {
+          const auto selection = selectTerm(record, *term, false, cancel);
           if (!selection.match.score) {
             matched = false;
             break;
@@ -453,7 +601,18 @@ QVector<Result> Index::search(const QString& query, Options options) const {
           score += *selection.match.score;
         }
         if (matched) {
-          retain(heap, {.source = &group.source, .record = &record, .score = score});
+          if (boosted) {
+            score += boosts->value(record.id);
+          }
+          const Ranked candidate{.source = &group.source, .record = &record, .score = score};
+          if (filtering) {
+            ordered.append(candidate);
+            if (ordered.size() == options.limit) {
+              return;
+            }
+          } else {
+            retain(heap, candidate);
+          }
         }
       }
     }
@@ -469,11 +628,17 @@ QVector<Result> Index::search(const QString& query, Options options) const {
       heap.pop();
     }
   }
-  QVector<Result> results;
-  results.reserve(static_cast<qsizetype>(best.size()));
+  ordered.reserve(ordered.size() + static_cast<qsizetype>(best.size()));
   while (!best.empty()) {
-    const Ranked ranked = best.top();
+    ordered.append(best.top());
     best.pop();
+  }
+  if (!filtering) {
+    std::ranges::reverse(ordered);
+  }
+  QVector<Result> results;
+  results.reserve(ordered.size());
+  for (const auto& ranked : std::as_const(ordered)) {
     Result result{
         .source = *ranked.source,
         .id = ranked.record->id,
@@ -482,7 +647,7 @@ QVector<Result> Index::search(const QString& query, Options options) const {
         .highlights = {},
     };
     for (const Term& term : std::as_const(terms)) {
-      auto selection = selectField(*ranked.record, term, true, cancellation);
+      auto selection = selectTerm(*ranked.record, term, true, cancellation);
       if (cancellation.requested()) {
         return {};
       }
@@ -497,7 +662,6 @@ QVector<Result> Index::search(const QString& query, Options options) const {
     }
     results.append(std::move(result));
   }
-  std::ranges::reverse(results);
   return cancellation.requested() ? QVector<Result>{} : results;
 }
 

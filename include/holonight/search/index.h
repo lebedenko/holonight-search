@@ -21,17 +21,35 @@ struct Record {
   QString id;
   QVector<Field> fields;
   int boost = 0;
+  bool file = false;
 };
 
 // Preserve the public enum representation.
 // NOLINTNEXTLINE(performance-enum-size)
 enum class Profile { General, Path };
 
+enum class Order { Ranked, Input };
+
+struct Selection {
+  QString source;
+  QString id;
+  QString query;
+  qint64 timestampMs;
+};
+
+using Boosts = QHash<QString, QHash<QString, int>>;
+QString normalizedQuery(const QString& query);
+Boosts selectionBoosts(const QVector<Selection>& selections, const QString& query, qint64 nowMs);
+
 struct Options {
   int limit = 80;
   Profile profile = Profile::General;
   const std::atomic_bool* cancelled = nullptr;
   QString source;  // Empty searches every source.
+  // Input keeps batch and record order within each source, with sources sorted by name.
+  Order order = Order::Ranked;
+  std::shared_ptr<const Boosts> boosts;
+  bool adjacentSwaps = false;
 };
 
 struct Highlight {
@@ -61,11 +79,13 @@ class Index {
     Field value;
     QString folded;
     quint64 character_mask = 0;
+    quint64 boundary_mask = 0;
   };
   struct IndexedRecord {
     QString id;
     QVarLengthArray<IndexedField, 2> fields;
     int boost = 0;
+    bool file = false;
     quint64 character_mask = 0;
   };
   using Batch = QVector<IndexedRecord>;

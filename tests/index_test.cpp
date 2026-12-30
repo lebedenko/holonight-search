@@ -298,3 +298,107 @@ TEST(SearchIndex, WorkerFailureStopsAndJoinsPeersBeforeRethrow) {
   EXPECT_THROW(Detail::runWorkers(3, nullptr, work), std::runtime_error);
   EXPECT_EQ(finished.load(), 2);
 }
+
+TEST(SearchIndex, BasenamePrefixesAndFileSuffixes) {
+  Index index;
+  index.replace("directories",
+                {path("holonight-files"), path("holonight-file-browser"), path("holonight-files-service"),
+                 path("holonight-profile"), path("holonight-config/files")});
+  for (const QString& query : {"hol fil", "fil hol"}) {
+    const auto hits = index.search(query, {.profile = Profile::Path});
+    ASSERT_EQ(hits.size(), 5);
+    EXPECT_EQ(hits.first().id, "holonight-files");
+    EXPECT_GT(hits.first().score, hits.at(1).score);
+  }
+  QVector<Record> files;
+  for (const QString& name :
+       {"image-service.md", "image-service.cpp", "image-service.ts", "image-service.md.cpp", "image-service-docs.md",
+        "image-service-test.ts", "src/finder-match.txt", "src/finder-model-audit-tool-chain-handler.cpp"}) {
+    auto record = path(name);
+    record.file = true;
+    files.append(std::move(record));
+  }
+  index.replace("files", std::move(files));
+  for (const QString& suffix : {"md", "cpp", "ts"}) {
+    for (const QString& prefix : {"", "."}) {
+      const auto hits = index.search("image service " + prefix + suffix, {.profile = Profile::Path});
+      ASSERT_FALSE(hits.isEmpty());
+      EXPECT_EQ(hits.first().id, "image-service." + suffix);
+    }
+  }
+  const auto finder = index.search("finder-match", {.profile = Profile::Path});
+  ASSERT_EQ(finder.size(), 2);
+  EXPECT_EQ(finder.first().id, "src/finder-match.txt");
+  EXPECT_EQ(finder.last().id, "src/finder-model-audit-tool-chain-handler.cpp");
+  index.replace("directories", {path("image-service.md")});
+  for (const QString& query : {"md", ".md"}) {
+    const auto hits = index.search(query, {.profile = Profile::Path});
+    ASSERT_GE(hits.size(), 2);
+    EXPECT_EQ(hits.first().source, "files");
+    EXPECT_EQ(hits.first().id, "image-service.md");
+  }
+}
+
+TEST(SearchIndex, WeightedCommandsAndApplicationsCanKeepInputOrder) {
+  Index index;
+  index.replace("palette", {{"copy", {{"name", "Copy path", 40}, {"description", "Open clipboard"}}},
+                            {"open", {{"name", "Open folder", 40}, {"alias", "browse", 20}, {"id", "files.open"}}}});
+  index.append("palette", {{"recent", {{"name", "Recent", 40}, {"alias", "open", 20}}}});
+  const auto ranked = index.search("open");
+  ASSERT_EQ(ranked.size(), 3);
+  EXPECT_EQ(ranked[0].id, "open");
+  EXPECT_EQ(ranked[1].id, "recent");
+  const auto filtered = index.search("open", {.limit = 2, .order = Order::Input});
+  ASSERT_EQ(filtered.size(), 2);
+  EXPECT_EQ(filtered[0].id, "copy");
+  EXPECT_EQ(filtered[1].id, "open");
+  EXPECT_EQ(index.search("browse files").first().id, "open");
+  index.replace("applications",
+                {{"viewer", {{"name", "Image Viewer", 40}, {"description", "Edit photos"}}},
+                 {"editor", {{"name", "Photo Editor", 40}, {"alias", "paint", 20}, {"id", "org.holonight.Images"}}}});
+  EXPECT_EQ(index.search("photo edit").first().id, "editor");
+  EXPECT_EQ(index.search("paint images").first().id, "editor");
+}
+
+TEST(SearchIndex, RecentSelectionsBoostBeforeLimitingAndDecay) {
+  Index index;
+  index.replace("directories", {path("holonight-files"), path("holonight-file-browser")});
+  constexpr qint64 week = 604800000;
+  const QVector<Selection> history(2, {"directories", "holonight-file-browser", "hol  fil", week});
+  const auto recent = selectionBoosts(history, "fil hol", week);
+  const auto related = selectionBoosts(history, "file hol", week);
+  const auto other = selectionBoosts(history, "browser", week);
+  EXPECT_GT(recent["directories"].value("holonight-file-browser"),
+            related["directories"].value("holonight-file-browser"));
+  EXPECT_GT(related["directories"].value("holonight-file-browser"),
+            other["directories"].value("holonight-file-browser"));
+  EXPECT_EQ(selectionBoosts(history, "fil hol", week * 5).size(), 0);
+  EXPECT_NE(normalizedQuery("Hol fil"), normalizedQuery("hol fil"));
+  Options options{.limit = 1, .profile = Profile::Path, .boosts = std::make_shared<const Boosts>(recent)};
+  EXPECT_EQ(index.search("fil hol", options).first().id, "holonight-file-browser");
+  index.replace("files", {path("holonight-file-browser"), path("holonight-files")});
+  options.source = "files";
+  EXPECT_EQ(index.search("fil hol", options).first().id, "holonight-files");
+  options.source = "directories";
+  index.append("directories", {path("hol-fil")});
+  EXPECT_EQ(index.search("fil hol", options).first().id, "hol-fil");
+}
+
+TEST(SearchIndex, AdjacentSwapsOnlyRecoverFailedTerms) {
+  Index index;
+  index.replace("keys", {{"binding", {{"name", "Super+Shift"}}}, {"literal", {{"name", "spuer shfit"}}}});
+  const Options recovery{.adjacentSwaps = true};
+  EXPECT_EQ(index.search("shfit spuer").size(), 1);
+  const auto hits = index.search("shfit spuer", recovery);
+  ASSERT_EQ(hits.size(), 2);
+  EXPECT_EQ(hits.first().id, "literal");
+  EXPECT_EQ(hits.last().highlights.first().positions, (QVector<int>{6, 7, 8, 9, 10, 0, 1, 2, 3, 4}));
+  index.replace("keys", {{"binding", {{"name", "Super+Shift"}}}});
+  EXPECT_EQ(index.search("shft sper", recovery).first().id, "binding");
+  EXPECT_TRUE(index.search("suepR", recovery).isEmpty());
+  EXPECT_TRUE(index.search("supe", recovery).size() > 0);
+  EXPECT_TRUE(index.search("suepr", recovery).size() > 0);
+  EXPECT_TRUE(index.search("usp", recovery).isEmpty());
+  EXPECT_TRUE(index.search("suepr shitf", recovery).size() > 0);
+  EXPECT_TRUE(index.search("suepr sfhti", recovery).isEmpty());
+}
